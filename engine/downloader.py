@@ -44,58 +44,36 @@ class Downloader:
         elif os.path.exists("/usr/bin/ffmpeg"):
             ffmpeg_dir = "/usr/bin"
 
-        cmd = [
-            "yt-dlp",
-            "-f", "bestaudio/best",
-            "--extract-audio",
-            "--audio-format", self.audio_format,
-            "--audio-quality", self.audio_quality,
-            "--convert-thumbnails", "jpg",
-            "--embed-thumbnail",
-            "--embed-metadata",
-            "--embed-chapters",
-            "--write-thumbnail",
-            "--write-info-json",
-            "--no-playlist",
-            "--retries", "10",
-            "--fragment-retries", "10",
-        ]
-
-        if ffmpeg_dir:
-            cmd.extend(["--ffmpeg-location", ffmpeg_dir])
-
+        attempts = []
         if self.cookies_file and os.path.exists(self.cookies_file):
-            cmd.extend(["--cookies", self.cookies_file])
-            cmd.extend(["--extractor-args", "youtube:player_client=android,ios,web"])
-        else:
-            # Fallback client configuration when no cookies are provided (visionos avoids bot challenge)
-            cmd.extend(["--extractor-args", "youtube:player_client=visionos,web"])
-
-        # Enable challenge solver and JS runtime
-        cmd.extend(["--remote-components", "ejs:github"])
-        if shutil.which("node") and not shutil.which("deno"):
-            cmd.extend(["--js-runtimes", "node"])
-
-        cmd.extend([
-            "-o", output_template,
-            video_url
-        ])
+            attempts.append(("cookies (tv,web_safari,web)", True, "youtube:player_client=tv,web_safari,web"))
+        attempts.append(("cookieless (visionos,android_vr,tv,ios,android)", False, "youtube:player_client=visionos,android_vr,tv,ios,android"))
+        attempts.append(("cookieless (mweb,web)", False, "youtube:player_client=mweb,web"))
 
         logger.info(f"Starting audio download for {video_id} ({video_url})")
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        audio_file = None
+        last_proc = None
 
-        # yt-dlp may exit non-zero due to non-fatal warnings (missing JS runtime,
-        # webp thumbnail conversion quirks, etc.) but still produce a valid audio file.
-        # We check for the output file first and only raise if nothing was produced.
-        audio_file = self._find_audio_file(ep_dir, video_id)
+        for label, use_cookies, extractor_args in attempts:
+            cmd = self._build_yt_dlp_cmd(
+                video_url=video_url,
+                output_template=output_template,
+                ffmpeg_dir=ffmpeg_dir,
+                extractor_args=extractor_args,
+                use_cookies=use_cookies,
+            )
+            last_proc = subprocess.run(cmd, capture_output=True, text=True)
+            audio_file = self._find_audio_file(ep_dir, video_id)
+            if audio_file:
+                if last_proc.returncode != 0:
+                    logger.warning(f"yt-dlp ({label}) exited {last_proc.returncode} for {video_id} but audio file found — treating as success.")
+                break
+            logger.warning(f"yt-dlp attempt [{label}] produced no audio for {video_id}; trying next fallback...")
 
         if not audio_file:
-            # Genuine failure — nothing was written to disk
-            logger.error(f"No output file produced for {video_id}.\nSTDERR: {proc.stderr}")
-            raise RuntimeError(f"yt-dlp failed (no audio file produced): {proc.stderr}")
-
-        if proc.returncode != 0:
-            logger.warning(f"yt-dlp exited {proc.returncode} for {video_id} but audio file found — treating as success with warnings.")
+            stderr = last_proc.stderr if last_proc else "No attempts executed"
+            logger.error(f"No output file produced for {video_id}.\nSTDERR: {stderr}")
+            raise RuntimeError(f"yt-dlp failed (no audio file produced): {stderr}")
 
         # Add trailing silence cushion (4 seconds) so Overcast / Smart Speed / streaming EOF never cuts off speech
         self._pad_audio_tail(audio_file, pad_seconds=4)
@@ -242,4 +220,41 @@ class Downloader:
         except Exception as e:
             logger.warning(f"Could not determine exact duration via ffprobe: {e}")
             return None
+
+    def _build_yt_dlp_cmd(
+        self,
+        video_url: str,
+        output_template: str,
+        ffmpeg_dir: Optional[str],
+        extractor_args: str,
+        use_cookies: bool = False,
+    ) -> list:
+        """Constructs a yt-dlp command list for a given player client strategy."""
+        cmd = [
+            "yt-dlp",
+            "-f", "bestaudio/best",
+            "--extract-audio",
+            "--audio-format", self.audio_format,
+            "--audio-quality", self.audio_quality,
+            "--convert-thumbnails", "jpg",
+            "--embed-thumbnail",
+            "--embed-metadata",
+            "--embed-chapters",
+            "--write-thumbnail",
+            "--write-info-json",
+            "--no-playlist",
+            "--retries", "10",
+            "--fragment-retries", "10",
+        ]
+        if ffmpeg_dir:
+            cmd.extend(["--ffmpeg-location", ffmpeg_dir])
+        if use_cookies and self.cookies_file and os.path.exists(self.cookies_file):
+            cmd.extend(["--cookies", self.cookies_file])
+        if extractor_args:
+            cmd.extend(["--extractor-args", extractor_args])
+        cmd.extend(["--remote-components", "ejs:github"])
+        if shutil.which("node") and not shutil.which("deno"):
+            cmd.extend(["--js-runtimes", "node"])
+        cmd.extend(["-o", output_template, video_url])
+        return cmd
 
